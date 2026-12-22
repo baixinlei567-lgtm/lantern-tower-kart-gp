@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Lantern Tower Kart GP · 燃灯塔卡丁大奖赛</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#1d3a24;
+    font-family:"Segoe UI",system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+    -webkit-user-select:none;user-select:none;touch-action:none}
+  #game{position:absolute;inset:0;display:block}
+  .touch{position:absolute;z-index:5;display:none;gap:10px}
+  .touch button{width:64px;height:64px;border-radius:50%;border:2px solid rgba(255,255,255,.55);
+    background:rgba(10,18,14,.42);color:#fff;font-size:24px;line-height:1;cursor:pointer}
+  .touch button.on{background:rgba(255,176,32,.75)}
+  #touchL{left:14px;bottom:16px}
+  #touchR{right:14px;bottom:16px}
+  body.touch .touch{display:flex}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div class="touch" id="touchL"><button id="tLeft">◀</button><button id="tRight">▶</button></div>
+<div class="touch" id="touchR"><button id="tBrake">▼</button><button id="tGas">▲</button></div>
+<script>
+'use strict';
+/* ================================================================
+   Lantern Tower Kart GP · 燃灯塔卡丁大奖赛
+   A complete top-down arcade kart racer around the Randeng Fo
+   Shelita (Lantern Tower) and the Grand Canal in Tongzhou, Beijing.
+   You + 5 AI rivals, drift-boosts, boost pads, cones, lap timing,
+   live standings, minimap, synthesized sound. One file, no assets.
+
+   Controls: WASD / arrows drive · Space or Shift drift (release
+   for a mini-turbo) · R reset to track · P pause · M mute ·
+   Enter start / restart · touch buttons on mobile.
+   URL params: ?seed=N  ?shot=start|race|drift|finish (frozen
+   deterministic scenes for screenshots)  ?laps=1|3|5
+   ================================================================ */
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let W = 1280, H = 800, DPR = 1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+}
+window.addEventListener('resize', resize); resize();
+
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+const SEED = (parseInt(params.get('seed') || '7', 10) || 7) >>> 0;
+let rngState = SEED * 2654435761 >>> 0;
+function rnd(){ rngState ^= rngState << 13; rngState ^= rngState >>> 17; rngState ^= rngState << 5; rngState >>>= 0; return rngState / 4294967296; }
+function rr(a, b){ return a + rnd() * (b - a); }
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+function angDiff(a, b){ let d = a - b; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return d; }
+function fmtTime(s){
+  if (!isFinite(s) || s == null) return '--:--.---';
+  const m = Math.floor(s / 60), sec = s - m * 60;
+  return m + ':' + (sec < 10 ? '0' : '') + sec.toFixed(3);
+}
+function ordinal(n){ return n + (['th','st','nd','rd'][((n % 100) > 10 && (n % 100) < 14) ? 0 : Math.min(n % 10, 4)] || 'th'); }
+
+/* ---------------- Track geometry ----------------
+   Closed Catmull-Rom spline through hand-placed control points:
+   a long start straight by the canal, a fast right sweeper, an
+   esses section, a hairpin behind the tower and a technical
+   infield. Sampled into N points with tangent / normal / length. */
+const CTRL = [
+  [-900, 500], [-300, 570], [300, 570], [800, 490], [1060, 260],
+  [920, 10], [1060, -300], [820, -560], [360, -470], [110, -660],
+  [-350, -560], [-610, -300], [-450, -40], [-760, 150], [-1060, 260]
+];
+const PER = 40, N = CTRL.length * PER;
+const PTS = [];
+for (let i = 0; i < CTRL.length; i++){
+  const p0 = CTRL[(i - 1 + CTRL.length) % CTRL.length], p1 = CTRL[i];
+  const p2 = CTRL[(i + 1) % CTRL.length], p3 = CTRL[(i + 2) % CTRL.length];
+  for (let j = 0; j < PER; j++){
+    const t = j / PER, t2 = t * t, t3 = t2 * t;
+    PTS.push({
+      x: 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+      y: 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3)
+    });
+  }
+}
+const HALF_W = 78;                       // half track width (world units)
+for (let i = 0; i < N; i++){
+  const a = PTS[(i - 1 + N) % N], b = PTS[(i + 1) % N], p = PTS[i];
+  let tx = b.x - a.x, ty = b.y - a.y; const m = Math.hypot(tx, ty) || 1;
+  p.tx = tx / m; p.ty = ty / m; p.nx = -p.ty; p.ny = p.tx;
+  const q = PTS[(i + 1) % N];
+  p.seg = Math.hypot(q.x - p.x, q.y - p.y);
+  // curvature ahead, for AI braking
+  const ahead = PTS[(i + 26) % N];
+  p.curve = 0; // filled below once tangents exist
+}
+let TRACK_LEN = 0; for (const p of PTS) TRACK_LEN += p.seg;
+for (let i = 0; i < N; i++){
+  const a = PTS[i], b = PTS[(i + 30) % N];
+  a.curve = Math.abs(angDiff(Math.atan2(b.ty, b.tx), Math.atan2(a.ty, a.tx)));
+}
+function pointAt(prog, lateral){         // prog in samples, fractional ok
+  const i0 = ((Math.floor(prog) % N) + N) % N, i1 = (i0 + 1) % N, f = prog - Math.floor(prog);
+  const a = PTS[i0], b = PTS[i1];
+  const x = lerp(a.x, b.x, f), y = lerp(a.y, b.y, f);
+  const nx = lerp(a.nx, b.nx, f), ny = lerp(a.ny, b.ny, f);
+  const tx = lerp(a.tx, b.tx, f), ty = lerp(a.ty, b.ty, f);
+  return { x: x + nx * lateral, y: y + ny * lateral, nx, ny, tx, ty, ang: Math.atan2(ty, tx), curve: a.curve, seg: a.seg };
+}
+function nearestIdx(x, y, around){
+  let best = around, bd = Infinity;
+  const span = around == null ? N : 90;
+  const from = around == null ? 0 : around - span;
+  for (let k = 0; k < (around == null ? N : span * 2 + 1); k++){
+    const i = ((from + k) % N + N) % N, p = PTS[i];
+    const d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+    if (d < bd){ bd = d; best = i; }
+  }
+  return { idx: best, dist: Math.sqrt(bd) };
+}
+
+/* Boost pads and cones at fixed track fractions. */
+const PADS = [0.10, 0.34, 0.55, 0.79].map((f, i) => ({ prog: f * N, lat: [0, -30, 26, 0][i], cool: 0 }));
+const CONES = [];
+for (const [f, lat] of [[0.16,52],[0.17,60],[0.42,-56],[0.63,54],[0.64,62],[0.88,-54],[0.93,50]]){
+  const p = pointAt(f * N, lat);
+  CONES.push({ x: p.x, y: p.y, hit: 0, vx: 0, vy: 0, rot: 0 });
+}
+/* Scenery: trees / lamps kept clear of the asphalt. */
+const TREES = [], LAMPS = [];
+for (let tries = 0; tries < 900 && TREES.length < 130; tries++){
+  const x = rr(-1350, 1350), y = rr(-920, 900);
+  if (nearestIdx(x, y, null).dist < HALF_W + 55) continue;
+  if (Math.hypot(x + 60, y + 60) < 210) continue;          // tower plaza
+  if (y > 800) continue;                                    // canal
+  TREES.push({ x, y, r: rr(17, 34), tone: rnd() });
+}
+for (let i = 0; i < N; i += 50){
+  const p = PTS[i], side = (i / 50) % 2 ? 1 : -1;
+  LAMPS.push({ x: p.x + p.nx * (HALF_W + 26) * side, y: p.y + p.ny * (HALF_W + 26) * side });
+}
+
+/* ---------------- Racers & race state ---------------- */
+const RACER_DEFS = [
+  { name: 'You · 你',        color: '#e63b2e', dark: '#8f1d14', helmet: '#ffd23e', ai: false },
+  { name: 'Dengdeng 灯灯',   color: '#ffb020', dark: '#9a6408', helmet: '#e63b2e', ai: true, skill: 0.985 },
+  { name: 'A-Lei 阿磊',      color: '#2e7de6', dark: '#174a8f', helmet: '#ffffff', ai: true, skill: 0.962 },
+  { name: 'Canal Cat 运河猫', color: '#37b24d', dark: '#1e6b2e', helmet: '#ffe3ec', ai: true, skill: 0.945 },
+  { name: 'Bell Keeper 守铃人', color: '#9775fa', dark: '#5f3dc4', helmet: '#d0bfff', ai: true, skill: 0.928 },
+  { name: 'Night Ferry 夜渡', color: '#22b8cf', dark: '#0b7285', helmet: '#fff3bf', ai: true, skill: 0.910 }
+];
+let LAPS = [1, 3, 5].includes(parseInt(params.get('laps') || '3', 10)) ? parseInt(params.get('laps'), 10) : 3;
+let state = 'menu';            // menu | countdown | racing | paused | finished
+let racers = [], player = null;
+let raceTime = 0, countdownT = 0, banner = '', bannerT = 0, shake = 0;
+let cam = { x: 0, y: 0, zoom: 1 };
+let skids = [], particles = [];
+let muted = false, helpOn = false;
+
+function makeRacers(){
+  racers = RACER_DEFS.map((d, i) => {
+    // Grid: two columns behind the start line (sample 0).
+    const row = Math.floor(i / 2), col = i % 2;
+    const prog = -14 - row * 11, lat = col === 0 ? -34 : 34;
+    const p = pointAt(prog, lat);
+    return {
+      def: d, i, x: p.x, y: p.y, ang: p.ang, vx: 0, vy: 0,
+      prog, lat, idx: ((Math.round(prog) % N) + N) % N, offTrack: false,
+      speed: 0, steerVis: 0, drifting: false, driftCharge: 0, driftDir: 0,
+      boostT: 0, lap: 1, lapStart: 0, lastLap: null, bestLap: null,
+      finishTime: null, aiPhase: rr(0, Math.PI * 2), aiLat: lat, wobble: rr(0.7, 1.3)
+    };
+  });
+  player = racers[0];
+}
+function resetRace(){
+  makeRacers();
+  raceTime = 0; banner = ''; bannerT = 0; shake = 0;
+  skids = []; particles = [];
+  for (const c of CONES){ c.hit = 0; c.vx = c.vy = c.rot = 0; }
+  for (const p of PADS) p.cool = 0;
+  const p = pointAt(player.prog, 0); cam.x = p.x; cam.y = p.y;
+}
+function standings(){
+  return [...racers].sort((a, b) => {
+    if (a.finishTime != null && b.finishTime != null) return a.finishTime - b.finishTime;
+    if (a.finishTime != null) return -1;
+    if (b.finishTime != null) return 1;
+    return b.prog - a.prog;
+  });
+}
+function playerPos(){ return standings().indexOf(player) + 1; }
+function showBanner(text, secs){ banner = text; bannerT = secs || 2.2; }
+
+/* ---------------- Input ---------------- */
+const keys = {};
+const KEYMAP = { ArrowUp:'up', KeyW:'up', ArrowDown:'down', KeyS:'down',
+  ArrowLeft:'left', KeyA:'left', ArrowRight:'right', KeyD:'right',
+  Space:'drift', ShiftLeft:'drift', ShiftRight:'drift' };
+window.addEventListener('keydown', e => {
+  if (KEYMAP[e.code]){ keys[KEYMAP[e.code]] = true; e.preventDefault(); }
+  if (e.repeat) return;
+  initAudio();
+  if (e.code === 'Enter'){
+    if (state === 'menu' || state === 'finished') startCountdown();
+  }
+  if (e.code === 'KeyM') muted = !muted;
+  if (e.code === 'KeyH') helpOn = !helpOn;
+  if (e.code === 'KeyP' || e.code === 'Escape'){
+    if (state === 'racing') state = 'paused';
+    else if (state === 'paused') state = 'racing';
+  }
+  if (e.code === 'KeyR' && state === 'racing') resetKartToTrack();
+  if (state === 'menu' && ['Digit1','Digit2','Digit3'].includes(e.code))
+    LAPS = [1, 3, 5][parseInt(e.code.slice(-1), 10) - 1];
+});
+window.addEventListener('keyup', e => { if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false; });
+canvas.addEventListener('pointerdown', e => {
+  initAudio();
+  const r = canvas.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  if (state === 'menu'){
+    // lap selector pills + start button (geometry mirrors drawMenu)
+    for (let i = 0; i < 3; i++){
+      const bx = W / 2 - 170 + i * 120;
+      if (mx > bx && mx < bx + 100 && my > H / 2 + 96 && my < H / 2 + 140) LAPS = [1, 3, 5][i];
+    }
+    if (mx > W / 2 - 130 && mx < W / 2 + 130 && my > H / 2 + 162 && my < H / 2 + 222) startCountdown();
+  } else if (state === 'finished'){
+    if (mx > W / 2 - 175 && mx < W / 2 + 175 && my > H - 118 && my < H - 58) startCountdown();
+  } else if (state === 'paused') state = 'racing';
+});
+if ('ontouchstart' in window) document.body.classList.add('touch');
+for (const [id, k] of [['tLeft','left'],['tRight','right'],['tGas','up'],['tBrake','down']]){
+  const el = document.getElementById(id);
+  const on = e => { e.preventDefault(); initAudio(); keys[k] = true; el.classList.add('on'); };
+  const off = e => { e.preventDefault(); keys[k] = false; el.classList.remove('on'); };
+  el.addEventListener('pointerdown', on);
+  el.addEventListener('pointerup', off);
+  el.addEventListener('pointerleave', off);
+  el.addEventListener('pointercancel', off);
+}
+function resetKartToTrack(){
+  const p = pointAt(player.prog, 0);
+  player.x = p.x; player.y = p.y; player.ang = p.ang;
+  player.vx = player.vy = 0; player.drifting = false; player.driftCharge = 0;
+}
+
+/* ---------------- Synthesized sound ---------------- */
+let AC = null, engineOsc = null, engineGain = null;
+function initAudio(){
+  if (AC || SHOT) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    engineOsc = AC.createOscillator(); engineOsc.type = 'sawtooth';
+    const filt = AC.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 700;
+    engineGain = AC.createGain(); engineGain.gain.value = 0;
+    engineOsc.connect(filt).connect(engineGain).connect(AC.destination);
+    engineOsc.start();
+  } catch (err) { AC = null; }
+}
+function beep(freq, dur, vol, type){
+  if (!AC || muted) return;
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'square'; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol || 0.08, AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, AC.currentTime + dur);
+  o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime + dur);
+}
+function updateEngineSound(){
+  if (!AC) return;
+  const on = !muted && (state === 'racing' || state === 'countdown');
+  const sp = Math.abs(player.speed);
+  engineOsc.frequency.value = 55 + sp * 0.32 + (player.boostT > 0 ? 40 : 0);
+  engineGain.gain.value = on ? 0.028 + Math.min(sp / 600, 1) * 0.03 : 0;
+}
+
+/* ---------------- Race flow ---------------- */
+function startCountdown(){
+  resetRace();
+  state = 'countdown'; countdownT = 3.999;
+  helpOn = false;
+}
+function finishRace(){
+  state = 'finished';
+  beep(660, 0.18, 0.1); setTimeout(() => beep(880, 0.18, 0.1), 160);
+  setTimeout(() => beep(1320, 0.34, 0.1), 330);
+}
+function crossLap(r){
+  const lapTime = raceTime - r.lapStart;
+  if (r.lap >= 1 && lapTime > 3){
+    r.lastLap = lapTime;
+    if (r.bestLap == null || lapTime < r.bestLap) r.bestLap = lapTime;
+  }
+  r.lapStart = raceTime;
+  r.lap += 1;
+  if (r === player){
+    if (r.lap > LAPS){ /* handled by finish check */ }
+    else if (r.lap === LAPS){ showBanner('FINAL LAP · 最后一圈!'); beep(990, 0.16, 0.09); }
+    else { showBanner('LAP ' + r.lap + ' · ' + fmtTime(r.lastLap)); beep(880, 0.14, 0.08); }
+  }
+}
+
+/* ---------------- Simulation ---------------- */
+function updatePlayer(dt){
+  const p = player;
+  const fx = Math.cos(p.ang), fy = Math.sin(p.ang);
+  let fwd = p.vx * fx + p.vy * fy;                 // forward speed
+  let lat = -p.vx * fy + p.vy * fx;                // lateral slide
+  const steer = (keys.left ? -1 : 0) + (keys.right ? 1 : 0);
+  p.steerVis = lerp(p.steerVis, steer, Math.min(1, dt * 10));
+
+  // Drift: hold Space while steering at speed; release for mini-turbo.
+  const wantDrift = keys.drift && steer !== 0 && fwd > 190 && !p.offTrack;
+  if (wantDrift && !p.drifting){ p.drifting = true; p.driftDir = steer; p.driftCharge = 0; }
+  if (p.drifting){
+    if (!keys.drift || fwd < 120){
+      if (p.driftCharge > 0.45){ p.boostT = Math.max(p.boostT, 0.55 + p.driftCharge * 0.5); beep(520, 0.22, 0.07, 'sawtooth'); }
+      p.drifting = false; p.driftCharge = 0;
+    } else {
+      p.driftCharge = Math.min(1.6, p.driftCharge + dt);
+      spawnSmoke(p);
+      if (Math.random() < 0.85) addSkid(p);
+    }
+  }
+
+  const turnBase = p.drifting ? 3.05 : 2.25;
+  const speedFactor = clamp(Math.abs(fwd) / 210, 0, 1) * (1 - clamp(Math.abs(fwd) / 900, 0, 0.35));
+  p.ang += steer * turnBase * speedFactor * dt * (fwd < 0 ? -1 : 1) * (p.drifting && steer !== p.driftDir ? 0.45 : 1);
+
+  const boosting = p.boostT > 0;
+  if (boosting){ p.boostT -= dt; spawnFlame(p); }
+  const maxFwd = p.offTrack ? 235 : (boosting ? 690 : 545);
+  if (keys.up) fwd += (boosting ? 520 : 400) * dt;
+  else if (boosting) fwd += 380 * dt;
+  if (keys.down) fwd -= (fwd > 30 ? 560 : 260) * dt;
+  // drag + rolling resistance; grass bites hard
+  fwd -= fwd * (p.offTrack ? 1.15 : 0.32) * dt;
+  if (!keys.up && !keys.down) fwd -= fwd * 0.55 * dt;
+  fwd = Math.max(-170, fwd);
+  if (fwd > maxFwd) fwd = Math.max(maxFwd, fwd - 340 * dt);
+
+  const grip = p.drifting ? 2.1 : 8.5;             // lateral velocity decay
+  lat -= lat * Math.min(1, grip * dt);
+  const nfx = Math.cos(p.ang), nfy = Math.sin(p.ang);
+  p.vx = nfx * fwd - nfy * lat;
+  p.vy = nfy * fwd + nfx * lat;
+  p.x += p.vx * dt; p.y += p.vy * dt;
+  p.speed = fwd;
+
+  // progress along the spline (windowed nearest search)
+  const near = nearestIdx(p.x, p.y, p.idx);
+  let delta = near.idx - p.idx;
+  if (delta > N / 2) delta -= N; else if (delta < -N / 2) delta += N;
+  const prevLapBand = Math.floor(p.prog / N);
+  p.prog += delta; p.idx = near.idx;
+  p.offTrack = near.dist > HALF_W - 4;
+  const band = Math.floor(p.prog / N);
+  if (band > prevLapBand && p.prog > 0) crossLap(p);
+  if (p.finishTime == null && p.prog >= LAPS * N){ p.finishTime = raceTime; finishRace(); }
+
+  // boost pads
+  for (const pad of PADS){
+    if (pad.cool > 0) continue;
+    const pp = pointAt(pad.prog, pad.lat);
+    if (Math.hypot(p.x - pp.x, p.y - pp.y) < 46){
+      p.boostT = Math.max(p.boostT, 1.15); pad.cool = 2.5;
+      beep(740, 0.2, 0.08, 'sawtooth'); showBanner('BOOST! 加速!', 0.9);
+    }
+  }
+  // cones
+  for (const c of CONES){
+    if (c.hit) continue;
+    if (Math.hypot(p.x - c.x, p.y - c.y) < 26){
+      c.hit = 1; c.vx = p.vx * 0.7 + rr(-60, 60); c.vy = p.vy * 0.7 + rr(-60, 60);
+      p.vx *= 0.55; p.vy *= 0.55; shake = Math.max(shake, 5);
+      beep(180, 0.12, 0.09, 'triangle');
+    }
+  }
+}
+
+function updateAI(r, dt){
+  if (r.finishTime != null){ r.speed = Math.max(0, r.speed - 200 * dt); }
+  const here = pointAt(r.prog, 0);
+  // target speed: skill-scaled, braked by upcoming curvature,
+  // gentle rubber-banding keeps the pack honest but beatable
+  let target = 545 * r.def.skill;
+  target *= 1 - clamp(here.curve * 1.15, 0, 0.46);
+  const gap = player.prog - r.prog;               // samples behind player
+  target *= 1 + clamp(gap / 2600, -0.035, 0.045);
+  if (r.boostT > 0){ r.boostT -= dt; target += 130; }
+  const accel = r.speed < target ? 330 : 620;
+  r.speed += clamp(target - r.speed, -accel * dt, accel * dt);
+  const segLen = Math.max(here.seg, 4);
+  const prevBand = Math.floor(r.prog / N);
+  r.prog += (r.speed / segLen) * dt;
+  const band = Math.floor(r.prog / N);
+  if (band > prevBand && r.prog > 0) crossLap(r);
+  if (r.finishTime == null && r.prog >= LAPS * N) r.finishTime = raceTime;
+
+  // racing line: wander + avoid the kart directly ahead
+  let wantLat = Math.sin(raceTime * 0.35 * r.wobble + r.aiPhase) * 34;
+  for (const o of racers){
+    if (o === r) continue;
+    const dProg = o.prog - r.prog;
+    if (dProg > 0 && dProg < 9 && Math.abs(o.lat - r.aiLat) < 30)
+      wantLat = clamp(r.aiLat + (r.aiLat <= o.lat ? -42 : 42), -52, 52);
+  }
+  r.aiLat = lerp(r.aiLat, wantLat, Math.min(1, dt * 1.6));
+  r.lat = r.aiLat;
+  const p = pointAt(r.prog, r.aiLat);
+  const prevAng = r.ang;
+  r.x = p.x; r.y = p.y; r.ang = p.ang + clamp(angDiff(p.ang, prevAng), -0.2, 0.2) * 0;
+  r.steerVis = clamp(angDiff(p.ang, prevAng) * 6, -1, 1);
+  r.idx = ((Math.round(r.prog) % N) + N) % N;
+  for (const pad of PADS){
+    if (pad.cool > 0) continue;
+    const pp = pointAt(pad.prog, pad.lat);
+    if (Math.hypot(r.x - pp.x, r.y - pp.y) < 42){ r.boostT = Math.max(r.boostT, 0.9); pad.cool = 2.5; }
+  }
+}
+
+function collideKarts(){
+  for (let i = 0; i < racers.length; i++) for (let j = i + 1; j < racers.length; j++){
+    const a = racers[i], b = racers[j];
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+    if (d > 0.01 && d < 34){
+      const push = (34 - d) / 2, ux = dx / d, uy = dy / d;
+      if (a === player){ a.x -= ux * push; a.y -= uy * push; a.vx *= 0.82; a.vy *= 0.82; shake = Math.max(shake, 4); beep(140, 0.1, 0.08, 'triangle'); }
+      if (b === player){ b.x += ux * push; b.y += uy * push; b.vx *= 0.82; b.vy *= 0.82; shake = Math.max(shake, 4); beep(140, 0.1, 0.08, 'triangle'); }
+      if (a.def.ai) a.speed *= 0.94;
+      if (b.def.ai) b.speed *= 0.94;
+    }
+  }
+}
+
+function addSkid(p){
+  skids.push({ x: p.x - Math.cos(p.ang) * 12, y: p.y - Math.sin(p.ang) * 12, ang: p.ang, life: 6 });
+  if (skids.length > 900) skids.splice(0, skids.length - 900);
+}
+function spawnSmoke(p){
+  particles.push({ x: p.x - Math.cos(p.ang) * 14 + rr(-6, 6), y: p.y - Math.sin(p.ang) * 14 + rr(-6, 6),
+    vx: rr(-25, 25), vy: rr(-25, 25), life: rr(0.4, 0.9), max: 0.9, r: rr(6, 13), kind: 'smoke' });
+}
+function spawnFlame(p){
+  const bx = p.x - Math.cos(p.ang) * 20, by = p.y - Math.sin(p.ang) * 20;
+  particles.push({ x: bx, y: by, vx: -Math.cos(p.ang) * rr(120, 220) + rr(-30, 30),
+    vy: -Math.sin(p.ang) * rr(120, 220) + rr(-30, 30), life: rr(0.16, 0.34), max: 0.34, r: rr(5, 11), kind: 'flame' });
+}
+function updateFx(dt){
+  for (const s of skids) s.life -= dt;
+  skids = skids.filter(s => s.life > 0);
+  for (const pt of particles){ pt.life -= dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; }
+  particles = particles.filter(pt => pt.life > 0);
+  for (const c of CONES) if (c.hit && (Math.abs(c.vx) > 4 || Math.abs(c.vy) > 4)){
+    c.x += c.vx * dt; c.y += c.vy * dt; c.vx *= 0.9; c.vy *= 0.9; c.rot += dt * 9;
+  }
+  for (const pad of PADS) if (pad.cool > 0) pad.cool -= dt;
+  if (bannerT > 0) bannerT -= dt;
+  shake = Math.max(0, shake - dt * 22);
+}
+
+/* ---------------- Rendering: world ---------------- */
+function trackPath(offset){
+  ctx.beginPath();
+  for (let i = 0; i <= N; i++){
+    const p = PTS[i % N];
+    const x = p.x + p.nx * offset, y = p.y + p.ny * offset;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+}
+function drawWorld(){
+  // grass with mowing stripes
+  ctx.fillStyle = '#3f7d3a'; ctx.fillRect(-1600, -1150, 3200, 2300);
+  ctx.fillStyle = 'rgba(255,255,255,0.045)';
+  for (let x = -1600; x < 1600; x += 160) ctx.fillRect(x, -1150, 80, 2300);
+  // Grand Canal along the south edge
+  const canal = ctx.createLinearGradient(0, 800, 0, 1150);
+  canal.addColorStop(0, '#2a7f9e'); canal.addColorStop(1, '#155e7a');
+  ctx.fillStyle = canal; ctx.fillRect(-1600, 812, 3200, 338);
+  ctx.fillStyle = '#c9b189'; ctx.fillRect(-1600, 796, 3200, 16);
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 3;
+  for (let i = 0; i < 26; i++){
+    const y = 850 + (i % 5) * 58, x = -1500 + i * 122 + Math.sin(raceTime * 0.7 + i) * 14;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x + 26, y - 7, x + 52, y); ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.font = '700 30px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('大 运 河 · GRAND CANAL', 0, 1010);
+
+  // kerbs: red base, white dashes, then asphalt on top
+  ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  trackPath(0); ctx.strokeStyle = '#c63b31'; ctx.lineWidth = HALF_W * 2 + 28; ctx.stroke();
+  trackPath(0); ctx.strokeStyle = '#f4f1e8'; ctx.lineWidth = HALF_W * 2 + 28;
+  ctx.setLineDash([30, 30]); ctx.stroke(); ctx.setLineDash([]);
+  trackPath(0); ctx.strokeStyle = '#3c4048'; ctx.lineWidth = HALF_W * 2; ctx.stroke();
+  trackPath(0); ctx.strokeStyle = 'rgba(255,255,255,0.05)'; ctx.lineWidth = HALF_W * 2 - 26; ctx.stroke();
+  // edge lines + centre dashes
+  for (const s of [-1, 1]){
+    trackPath(s * (HALF_W - 5)); ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 4; ctx.stroke();
+  }
+  trackPath(0); ctx.strokeStyle = 'rgba(255,213,79,0.5)'; ctx.lineWidth = 5;
+  ctx.setLineDash([26, 30]); ctx.stroke(); ctx.setLineDash([]);
+
+  // start / finish checker line + grid slots
+  const s0 = PTS[0];
+  ctx.save(); ctx.translate(s0.x, s0.y); ctx.rotate(Math.atan2(s0.ty, s0.tx));
+  const cell = 13;
+  for (let r = 0; r < 3; r++) for (let c = 0; c < Math.floor(HALF_W * 2 / cell); c++){
+    ctx.fillStyle = (r + c) % 2 ? '#14161a' : '#f7f7f7';
+    ctx.fillRect(-cell * 1.5 + r * cell, -HALF_W + c * cell, cell, cell);
+  }
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)'; ctx.lineWidth = 3;
+  for (let i = 0; i < 6; i++){
+    const row = Math.floor(i / 2), col = i % 2;
+    const p = pointAt(-14 - row * 11, col === 0 ? -34 : 34);
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.ang);
+    ctx.strokeRect(-24, -17, 48, 34); ctx.restore();
+  }
+
+  // boost pads
+  for (const pad of PADS){
+    const p = pointAt(pad.prog, pad.lat);
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.ang);
+    const glow = pad.cool > 0 ? 0.25 : 0.65 + Math.sin(raceTime * 6) * 0.25;
+    ctx.fillStyle = 'rgba(20,60,80,' + (glow * 0.8) + ')';
+    roundRect(-34, -30, 68, 60, 10); ctx.fill();
+    ctx.strokeStyle = 'rgba(64,224,255,' + glow + ')'; ctx.lineWidth = 4;
+    for (let k = -1; k <= 1; k++){
+      ctx.beginPath(); ctx.moveTo(k * 20 - 9, -17); ctx.lineTo(k * 20 + 9, 0); ctx.lineTo(k * 20 - 9, 17); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // skid marks
+  ctx.strokeStyle = 'rgba(18,18,20,0.5)'; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  for (const s of skids){
+    ctx.globalAlpha = clamp(s.life / 6, 0, 1) * 0.75;
+    const fx = Math.cos(s.ang), fy = Math.sin(s.ang), nx = -fy, ny = fx;
+    for (const side of [-11, 11]){
+      ctx.beginPath();
+      ctx.moveTo(s.x + nx * side - fx * 9, s.y + ny * side - fy * 9);
+      ctx.lineTo(s.x + nx * side + fx * 9, s.y + ny * side + fy * 9);
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  drawTowerPlaza();
+  // trees (shadow + canopy)
+  for (const t of TREES){
+    ctx.fillStyle = 'rgba(0,0,0,0.18)';
+    ctx.beginPath(); ctx.ellipse(t.x + 8, t.y + 10, t.r, t.r * 0.8, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = t.tone > 0.88 ? '#c96f2e' : (t.tone > 0.5 ? '#2e6b2a' : '#38793a');
+    ctx.beginPath(); ctx.arc(t.x, t.y, t.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.13)';
+    ctx.beginPath(); ctx.arc(t.x - t.r * 0.32, t.y - t.r * 0.32, t.r * 0.55, 0, Math.PI * 2); ctx.fill();
+  }
+  // lantern lamps around the circuit
+  for (const l of LAMPS){
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath(); ctx.arc(l.x + 3, l.y + 4, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#8f1d14'; ctx.beginPath(); ctx.arc(l.x, l.y, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd23e'; ctx.beginPath(); ctx.arc(l.x, l.y, 4.5, 0, Math.PI * 2); ctx.fill();
+  }
+  // grandstand by the start straight
+  drawGrandstand();
+  // cones
+  for (const c of CONES) drawCone(c);
+  // particles under karts
+  for (const pt of particles){
+    const a = clamp(pt.life / pt.max, 0, 1);
+    ctx.fillStyle = pt.kind === 'flame'
+      ? 'rgba(255,' + Math.round(120 + a * 110) + ',30,' + (a * 0.85) + ')'
+      : 'rgba(235,235,235,' + (a * 0.55) + ')';
+    ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r * (pt.kind === 'smoke' ? (1.6 - a) : a), 0, Math.PI * 2); ctx.fill();
+  }
+  // karts, player last (on top)
+  for (const r of racers) if (r !== player) drawKart(r);
+  drawKart(player);
+}
+function roundRect(x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+/* The Lantern Tower seen from above: octagonal plaza, tiered roofs,
+   bronze bells around the eaves — the circuit's landmark. */
+function drawTowerPlaza(){
+  const cx = -60, cy = -60;
+  ctx.fillStyle = '#b8a888'; ctx.beginPath(); ctx.arc(cx, cy, 168, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#c9b995'; ctx.beginPath(); ctx.arc(cx, cy, 148, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(120,95,60,0.5)'; ctx.lineWidth = 3;
+  for (let i = 0; i < 8; i++){
+    const a = i / 8 * Math.PI * 2;
+    ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * 60, cy + Math.sin(a) * 60);
+    ctx.lineTo(cx + Math.cos(a) * 148, cy + Math.sin(a) * 148); ctx.stroke();
+  }
+  const tiers = [[104, '#5d6d7e'], [86, '#71879c'], [68, '#5d6d7e'], [50, '#71879c'], [34, '#8f1d14']];
+  tiers.forEach(([r, col], ti) => {
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    octagon(cx + 7, cy + 9, r); ctx.fill();
+    ctx.fillStyle = col; octagon(cx, cy, r); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)'; ctx.lineWidth = 2; octagon(cx, cy, r); ctx.stroke();
+    // bronze bells on the eave corners
+    ctx.fillStyle = '#d9a441';
+    for (let i = 0; i < 8; i++){
+      const a = i / 8 * Math.PI * 2 + Math.PI / 8;
+      ctx.beginPath(); ctx.arc(cx + Math.cos(a) * r * 0.94, cy + Math.sin(a) * r * 0.94, 4.5 - ti * 0.5, 0, Math.PI * 2); ctx.fill();
+    }
+  });
+  ctx.fillStyle = '#ffd23e'; ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#8f1d14'; ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(60,40,20,0.85)';
+  ctx.font = '700 26px "PingFang SC","Microsoft YaHei",sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('燃灯佛舍利塔', cx, cy + 196);
+  ctx.font = '600 15px "Segoe UI",sans-serif';
+  ctx.fillText('2,248 bronze bells', cx, cy + 218);
+}
+function octagon(x, y, r){
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++){
+    const a = i / 8 * Math.PI * 2 + Math.PI / 8;
+    const px = x + Math.cos(a) * r, py = y + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function drawGrandstand(){
+  const p = pointAt(58, HALF_W + 92);
+  ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.ang);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.fillRect(-152, -38, 310, 84);
+  ctx.fillStyle = '#7a4a35'; ctx.fillRect(-160, -46, 310, 84);
+  for (let row = 0; row < 4; row++){
+    ctx.fillStyle = row % 2 ? '#96604a' : '#87553f';
+    ctx.fillRect(-154, -40 + row * 19, 298, 15);
+    for (let i = 0; i < 34; i++){
+      const tones = ['#ffd23e', '#e63b2e', '#2e7de6', '#f4f1e8', '#37b24d'];
+      ctx.fillStyle = tones[(i * 7 + row * 3) % tones.length];
+      ctx.beginPath(); ctx.arc(-146 + i * 8.7, -32 + row * 19 + Math.sin(raceTime * 3 + i) * 1.4, 3.4, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.fillStyle = '#8f1d14'; ctx.fillRect(-160, -58, 310, 14);
+  ctx.fillStyle = '#fff'; ctx.font = '700 11px "Segoe UI",sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('LANTERN TOWER GP · 燃灯塔大奖赛', -5, -47);
+  ctx.restore();
+}
+function drawCone(c){
+  ctx.save(); ctx.translate(c.x, c.y); ctx.rotate(c.rot);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(3, 4, 11, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e8590c';
+  ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(0, 0, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e8590c'; ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawKart(r){
+  ctx.save(); ctx.translate(r.x, r.y); ctx.rotate(r.ang);
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath(); ctx.ellipse(4, 6, 26, 16, 0, 0, Math.PI * 2); ctx.fill();
+  // wheels (front pair steers)
+  ctx.fillStyle = '#16181c';
+  for (const [wx, wy, front] of [[15,-15,1],[15,15,1],[-15,-16,0],[-15,16,0]]){
+    ctx.save(); ctx.translate(wx, wy); if (front) ctx.rotate(r.steerVis * 0.45);
+    roundRect(-8, -4.5, 16, 9, 3); ctx.fill(); ctx.restore();
+  }
+  // body
+  ctx.fillStyle = r.def.color;
+  roundRect(-22, -13, 46, 26, 9); ctx.fill();
+  ctx.fillStyle = r.def.dark;
+  roundRect(-22, -13, 14, 26, 7); ctx.fill();              // rear / seat back
+  ctx.beginPath();                                          // nose cone
+  ctx.moveTo(24, -8); ctx.lineTo(34, 0); ctx.lineTo(24, 8); ctx.closePath();
+  ctx.fillStyle = r.def.color; ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  roundRect(-4, -3.5, 22, 7, 3); ctx.fill();                // racing stripe
+  // spoiler
+  ctx.fillStyle = r.def.dark; roundRect(-27, -17, 7, 34, 3); ctx.fill();
+  // driver: suit + helmet
+  ctx.fillStyle = r.def.dark; ctx.beginPath(); ctx.arc(-8, 0, 9, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = r.def.helmet; ctx.beginPath(); ctx.arc(-6, 0, 7.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(20,24,32,0.85)';
+  ctx.beginPath(); ctx.ellipse(-1.5, 0, 3.6, 5.4, 0, 0, Math.PI * 2); ctx.fill(); // visor
+  // number roundel
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(13, 0, 6.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#16181c'; ctx.font = '800 10px "Segoe UI",sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(String(r.i + 1), 13, 0.5);
+  ctx.textBaseline = 'alphabetic';
+  ctx.restore();
+  // name tag for rivals (and a marker over the player)
+  ctx.font = '600 13px "Segoe UI","PingFang SC",sans-serif'; ctx.textAlign = 'center';
+  const label = r === player ? '▼ YOU' : r.def.name;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  const tw = ctx.measureText(label).width;
+  roundRect(r.x - tw / 2 - 6, r.y - 52, tw + 12, 19, 9); ctx.fill();
+  ctx.fillStyle = r === player ? '#ffd23e' : '#fff';
+  ctx.fillText(label, r.x, r.y - 38);
+}
+
+/* ---------------- Rendering: HUD & screens ---------------- */
+function panel(x, y, w, h){
+  ctx.fillStyle = 'rgba(12,20,16,0.66)';
+  roundRect(x, y, w, h, 14); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = 1.5;
+  roundRect(x, y, w, h, 14); ctx.stroke();
+}
+function drawHUD(){
+  // position + lap (top-left)
+  panel(16, 16, 196, 104);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#ffd23e';
+  ctx.font = '800 52px "Segoe UI",sans-serif';
+  ctx.fillText(ordinal(playerPos()), 30, 72);
+  ctx.fillStyle = '#fff'; ctx.font = '700 19px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('LAP ' + Math.min(player.lap, LAPS) + ' / ' + LAPS + ' 圈', 32, 104);
+  ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.font = '600 14px "Segoe UI",sans-serif';
+  ctx.fillText('/ ' + racers.length, 136, 72);
+
+  // timing tower (top-right)
+  const tw = 252, tx = W - tw - 16;
+  panel(tx, 16, tw, 76 + racers.length * 26);
+  ctx.fillStyle = '#ffd23e'; ctx.font = '800 17px "Segoe UI",sans-serif';
+  ctx.fillText('⏱ ' + fmtTime(raceTime), tx + 16, 42);
+  ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.font = '600 13px "Segoe UI",sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('BEST ' + fmtTime(player.bestLap), tx + tw - 14, 42);
+  ctx.textAlign = 'left';
+  standings().forEach((r, i) => {
+    const y = 70 + i * 26;
+    if (r === player){ ctx.fillStyle = 'rgba(255,210,62,0.18)'; roundRect(tx + 8, y - 17, tw - 16, 23, 7); ctx.fill(); }
+    ctx.fillStyle = r.def.color; ctx.beginPath(); ctx.arc(tx + 24, y - 5, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '700 15px "Segoe UI","PingFang SC",sans-serif';
+    ctx.fillText((i + 1) + '. ' + r.def.name, tx + 40, y);
+    ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.font = '600 13px "Segoe UI",sans-serif';
+    const gapM = Math.round(Math.abs(player.prog - r.prog) * (TRACK_LEN / N) / 9);
+    ctx.fillText(r === player ? '—' : (r.finishTime != null ? fmtTime(r.finishTime) : gapM + 'm'), tx + tw - 14, y);
+    ctx.textAlign = 'left';
+  });
+  ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.font = '600 14px "Segoe UI",sans-serif';
+  ctx.fillText('LAST ' + fmtTime(player.lastLap) + '   CUR ' + fmtTime(raceTime - player.lapStart), tx + 16, 70 + racers.length * 26 - 2);
+
+  // speedometer (bottom-right)
+  const sx = W - 118, sy = H - 104;
+  panel(sx - 8, sy - 14, 110, 92);
+  ctx.textAlign = 'center'; ctx.fillStyle = player.boostT > 0 ? '#40e0ff' : '#fff';
+  ctx.font = '800 44px "Segoe UI",sans-serif';
+  ctx.fillText(String(Math.round(Math.abs(player.speed) * 0.32)), sx + 47, sy + 34);
+  ctx.fillStyle = 'rgba(255,255,255,0.65)'; ctx.font = '600 13px "Segoe UI",sans-serif';
+  ctx.fillText('km/h' + (player.boostT > 0 ? '  BOOST!' : ''), sx + 47, sy + 58);
+
+  // drift charge bar
+  if (player.drifting || player.driftCharge > 0){
+    const bw = 240, bx = W / 2 - bw / 2, by = H - 64;
+    panel(bx - 10, by - 26, bw + 20, 44);
+    ctx.fillStyle = 'rgba(255,255,255,0.2)'; roundRect(bx, by, bw, 12, 6); ctx.fill();
+    const frac = clamp(player.driftCharge / 1.2, 0, 1);
+    ctx.fillStyle = frac >= 0.38 ? '#40e0ff' : '#ffb020';
+    roundRect(bx, by, bw * frac, 12, 6); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '700 13px "Segoe UI","PingFang SC",sans-serif';
+    ctx.fillText(player.driftCharge > 0.45 ? 'RELEASE FOR MINI-TURBO! 松开加速!' : 'DRIFTING… 漂移蓄力', W / 2, by - 8);
+  }
+
+  drawMinimap();
+  // wrong way
+  const tang = PTS[player.idx];
+  const wrong = state === 'racing' && player.speed > 90 &&
+    (Math.cos(player.ang) * tang.tx + Math.sin(player.ang) * tang.ty) < -0.35;
+  if (wrong){
+    ctx.fillStyle = 'rgba(200,30,20,0.88)';
+    roundRect(W / 2 - 150, 92, 300, 48, 12); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '800 26px "Segoe UI","PingFang SC",sans-serif';
+    ctx.textAlign = 'center'; ctx.fillText('⚠ WRONG WAY 逆行!', W / 2, 126);
+  }
+  if (player.offTrack && state === 'racing' && Math.abs(player.speed) > 60){
+    ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.font = '700 16px "Segoe UI","PingFang SC",sans-serif';
+    ctx.textAlign = 'center'; ctx.fillText('🌿 OFF TRACK — grass is slow! 草地减速', W / 2, H - 96);
+  }
+  // banner
+  if (bannerT > 0 && banner){
+    ctx.globalAlpha = clamp(bannerT, 0, 1);
+    ctx.font = '800 44px "Segoe UI","PingFang SC",sans-serif'; ctx.textAlign = 'center';
+    ctx.lineWidth = 8; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.strokeText(banner, W / 2, 168);
+    ctx.fillStyle = '#ffd23e'; ctx.fillText(banner, W / 2, 168);
+    ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = '600 13px "Segoe UI",sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('WASD / arrows drive · Space drift · R reset · P pause · M ' + (muted ? 'unmute' : 'mute'), 18, H - 16);
+}
+function drawMinimap(){
+  const mw = 218, mh = 158, mx = 16, my = H - mh - 34;
+  panel(mx, my, mw, mh);
+  const sx = x => mx + (x + 1250) / 2500 * mw;
+  const sy = y => my + (y + 860) / 1720 * mh;
+  ctx.beginPath();
+  for (let i = 0; i <= N; i += 4){
+    const p = PTS[i % N];
+    if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y));
+  }
+  ctx.closePath();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)'; ctx.lineWidth = 5; ctx.lineJoin = 'round'; ctx.stroke();
+  ctx.strokeStyle = '#3c4048'; ctx.lineWidth = 2.5; ctx.stroke();
+  for (const r of racers){
+    ctx.fillStyle = r.def.color;
+    ctx.beginPath(); ctx.arc(sx(r.x), sy(r.y), r === player ? 6 : 4.5, 0, Math.PI * 2); ctx.fill();
+    if (r === player){ ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(); }
+  }
+}
+function drawMenu(){
+  ctx.fillStyle = 'rgba(8,18,12,0.45)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.font = '800 64px "Segoe UI","PingFang SC",sans-serif';
+  ctx.lineWidth = 10; ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  ctx.strokeText('🏮 Lantern Tower Kart GP', W / 2, H / 2 - 128);
+  ctx.fillStyle = '#ffd23e'; ctx.fillText('🏮 Lantern Tower Kart GP', W / 2, H / 2 - 128);
+  ctx.font = '700 34px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.strokeText('燃 灯 塔 卡 丁 大 奖 赛', W / 2, H / 2 - 76);
+  ctx.fillStyle = '#fff'; ctx.fillText('燃 灯 塔 卡 丁 大 奖 赛', W / 2, H / 2 - 76);
+  ctx.font = '600 19px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.fillText('Race 5 rivals around the tower & the Grand Canal · 绕燃灯塔与大运河，和 5 位对手一决高下', W / 2, H / 2 - 34);
+  ctx.fillText('WASD / arrows drive · Space drift → release for mini-turbo · hit cyan pads to boost', W / 2, H / 2 - 4);
+  ctx.fillText('方向键/WASD 驾驶 · 空格漂移松开加速 · 踩青色加速带 · 草地会减速，锥桶别撞', W / 2, H / 2 + 26);
+  ctx.font = '700 17px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('LAPS 圈数 (keys 1/2/3):', W / 2, H / 2 + 78);
+  [1, 3, 5].forEach((n, i) => {
+    const bx = W / 2 - 170 + i * 120, by = H / 2 + 96;
+    ctx.fillStyle = LAPS === n ? '#ffb020' : 'rgba(255,255,255,0.18)';
+    roundRect(bx, by, 100, 44, 12); ctx.fill();
+    ctx.fillStyle = LAPS === n ? '#3a2403' : '#fff';
+    ctx.font = '800 21px "Segoe UI",sans-serif';
+    ctx.fillText(n + (n === 1 ? ' LAP' : ' LAPS'), bx + 50, by + 29);
+  });
+  const by = H / 2 + 162;
+  ctx.fillStyle = '#e63b2e'; roundRect(W / 2 - 130, by, 260, 60, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.6)'; ctx.lineWidth = 2;
+  roundRect(W / 2 - 130, by, 260, 60, 16); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.font = '800 28px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('▶ START 开始', W / 2, by + 40);
+  ctx.font = '600 15px "Segoe UI",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('or press Enter · R resets to track · P pause · M mute', W / 2, by + 92);
+}
+function drawCountdown(){
+  const n = Math.ceil(countdownT - 0.999);
+  ctx.textAlign = 'center';
+  // start lights
+  for (let i = 0; i < 3; i++){
+    const x = W / 2 - 70 + i * 70, y = 120;
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.beginPath(); ctx.arc(x, y, 27, 0, Math.PI * 2); ctx.fill();
+    const lit = countdownT <= 3 - i;
+    ctx.fillStyle = lit ? (n <= 0 ? '#37b24d' : '#e63b2e') : 'rgba(255,255,255,0.18)';
+    ctx.beginPath(); ctx.arc(x, y, 20, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.font = '800 110px "Segoe UI","PingFang SC",sans-serif';
+  ctx.lineWidth = 14; ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  const label = n > 0 ? String(n) : 'GO!';
+  ctx.strokeText(label, W / 2, H / 2 - 40);
+  ctx.fillStyle = n > 0 ? '#ffd23e' : '#51cf66';
+  ctx.fillText(label, W / 2, H / 2 - 40);
+  ctx.font = '700 22px "Segoe UI","PingFang SC",sans-serif'; ctx.fillStyle = '#fff';
+  ctx.fillText(LAPS + (LAPS === 1 ? ' lap' : ' laps') + ' · ' + LAPS + ' 圈 · good luck!', W / 2, H / 2 + 6);
+}
+function drawFinished(){
+  ctx.fillStyle = 'rgba(8,18,12,0.52)'; ctx.fillRect(0, 0, W, H);
+  const pos = playerPos();
+  ctx.textAlign = 'center';
+  ctx.font = '800 58px "Segoe UI","PingFang SC",sans-serif';
+  ctx.lineWidth = 10; ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  const title = (pos === 1 ? '🏆 YOU WIN! 冠军!' : '🏁 Finished ' + ordinal(pos) + ' · 第 ' + pos + ' 名');
+  ctx.strokeText(title, W / 2, 108);
+  ctx.fillStyle = pos === 1 ? '#ffd23e' : '#fff'; ctx.fillText(title, W / 2, 108);
+  ctx.font = '600 20px "Segoe UI","PingFang SC",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillText('Your time ' + fmtTime(player.finishTime) + ' · best lap ' + fmtTime(player.bestLap) +
+    ' · 总成绩 ' + fmtTime(player.finishTime), W / 2, 146);
+  const bw = 560, bx = W / 2 - bw / 2, by = 176;
+  panel(bx, by, bw, 44 + racers.length * 44);
+  standings().forEach((r, i) => {
+    const y = by + 48 + i * 44;
+    if (r === player){ ctx.fillStyle = 'rgba(255,210,62,0.2)'; roundRect(bx + 10, y - 30, bw - 20, 40, 10); ctx.fill(); }
+    ctx.textAlign = 'left';
+    ctx.fillStyle = i === 0 ? '#ffd23e' : '#fff';
+    ctx.font = '800 24px "Segoe UI",sans-serif';
+    ctx.fillText((i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : (i + 1) + '.'), bx + 26, y);
+    ctx.fillStyle = r.def.color; ctx.beginPath(); ctx.arc(bx + 92, y - 8, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '700 22px "Segoe UI","PingFang SC",sans-serif';
+    ctx.fillText(r.def.name, bx + 116, y);
+    ctx.textAlign = 'right'; ctx.font = '600 20px "Segoe UI",sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillText(r.finishTime != null ? fmtTime(r.finishTime)
+      : '+' + Math.round((LAPS * N - r.prog) * (TRACK_LEN / N) / 9) + 'm', bx + bw - 28, y);
+  });
+  ctx.textAlign = 'center';
+  const ry = H - 118;
+  ctx.fillStyle = '#e63b2e'; roundRect(W / 2 - 175, ry, 350, 60, 16); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = '800 26px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('↻ RACE AGAIN 再来一局', W / 2, ry + 39);
+  ctx.font = '600 15px "Segoe UI",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.fillText('or press Enter', W / 2, ry + 88);
+}
+function drawPaused(){
+  ctx.fillStyle = 'rgba(8,18,12,0.55)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+  ctx.font = '800 52px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('⏸ PAUSED 已暂停', W / 2, H / 2 - 20);
+  ctx.font = '600 20px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('P / Esc / click to resume · WASD drive · Space drift · R reset · M mute', W / 2, H / 2 + 24);
+}
+
+/* ---------------- Main loop & camera ---------------- */
+function updateCamera(dt){
+  let tx, ty, tz;
+  if (state === 'menu'){
+    tx = 0; ty = -20; tz = Math.min(W / 2650, H / 1900);
+  } else {
+    tx = player.x + player.vx * 0.32; ty = player.y + player.vy * 0.32;
+    tz = clamp(Math.min(W / 1180, H / 820), 0.55, 1.25);
+  }
+  const k = state === 'menu' || SHOT ? 1 : Math.min(1, dt * 4.5);
+  cam.x = lerp(cam.x, tx, k); cam.y = lerp(cam.y, ty, k);
+  cam.zoom = lerp(cam.zoom, tz, Math.min(1, dt * 3) || (SHOT ? 1 : 0));
+  if (SHOT) cam.zoom = tz;
+}
+function render(){
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#2c5a30'; ctx.fillRect(0, 0, W, H);
+  const shx = shake ? rr(-shake, shake) : 0, shy = shake ? rr(-shake, shake) : 0;
+  ctx.translate(W / 2 + shx, H / 2 + shy);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-cam.x, -cam.y);
+  drawWorld();
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (state === 'menu') drawMenu();
+  else if (state === 'finished') drawFinished();
+  else {
+    drawHUD();
+    if (state === 'countdown') drawCountdown();
+    if (state === 'paused') drawPaused();
+    if (helpOn && state === 'racing'){
+      panel(W / 2 - 300, H / 2 - 120, 600, 240);
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+      ctx.font = '800 28px "Segoe UI","PingFang SC",sans-serif';
+      ctx.fillText('HOW TO PLAY 玩法', W / 2, H / 2 - 76);
+      ctx.font = '600 19px "Segoe UI","PingFang SC",sans-serif';
+      const lines = ['WASD / arrows — drive & steer 驾驶', 'Space + steer — drift, release for mini-turbo 漂移加速',
+        'Cyan pads = boost · grass & cones slow you down', 'R reset to track · P pause · M mute · H close'];
+      lines.forEach((s, i) => ctx.fillText(s, W / 2, H / 2 - 34 + i * 36));
+    }
+  }
+}
+let lastT = performance.now(), lastCountSec = 99;
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt = Math.min((now - lastT) / 1000, 0.05); lastT = now;
+  if (SHOT) dt = 0;                                  // frozen screenshot scenes
+  if (state === 'countdown' && dt > 0){
+    countdownT -= dt;
+    const sec = Math.ceil(countdownT - 0.999);
+    if (sec !== lastCountSec && sec >= 0){ lastCountSec = sec; beep(sec === 0 ? 990 : 440, sec === 0 ? 0.4 : 0.16, 0.1); }
+    if (countdownT <= 0){ state = 'racing'; raceTime = 0; for (const r of racers) r.lapStart = 0; showBanner('GO! 出发!', 1.1); }
+  } else if (state === 'racing' && dt > 0){
+    raceTime += dt;
+    updatePlayer(dt);
+    for (const r of racers) if (r.def.ai) updateAI(r, dt);
+    collideKarts();
+  }
+  if (dt > 0) updateFx(dt);
+  updateCamera(dt || 0.016);
+  updateEngineSound();
+  render();
+}
+
+/* ---------------- Deterministic screenshot scenes ----------------
+   ?shot=start|race|drift|finish — frozen, seeded compositions so
+   screenshots/ can be regenerated byte-for-byte from shots.json. */
+function placeRacer(r, prog, lat, speed){
+  const p = pointAt(prog, lat);
+  r.prog = prog; r.lat = lat; r.aiLat = lat; r.x = p.x; r.y = p.y;
+  r.ang = p.ang; r.speed = speed || 0;
+  r.idx = ((Math.round(prog) % N) + N) % N;
+  r.vx = Math.cos(p.ang) * (speed || 0); r.vy = Math.sin(p.ang) * (speed || 0);
+}
+function setupShot(){
+  resetRace();
+  if (SHOT === 'start'){
+    state = 'menu'; raceTime = 12;
+  } else if (SHOT === 'race'){
+    state = 'racing'; LAPS = 3; raceTime = 47.382;
+    placeRacer(player, N * 1 + 205, -18, 468);
+    placeRacer(racers[1], N + 232, 26, 452);
+    placeRacer(racers[2], N + 188, 30, 440);
+    placeRacer(racers[3], N + 160, -34, 428);
+    placeRacer(racers[4], N + 128, 12, 415);
+    placeRacer(racers[5], N + 96, -8, 402);
+    for (const r of racers){ r.lap = 2; r.lastLap = 24.913; r.bestLap = 24.913; r.lapStart = 24.913; }
+    player.boostT = 0.8;
+    for (let i = 0; i < 26; i++) spawnFlame(player);
+    showBanner('LAP 2 · 0:24.913', 2);
+  } else if (SHOT === 'drift'){
+    state = 'racing'; LAPS = 3; raceTime = 71.204;
+    const base = Math.round(N * 0.465);
+    placeRacer(player, N + base, 6, 392);
+    player.ang += 0.52; player.drifting = true; player.driftCharge = 0.92; player.steerVis = 1;
+    placeRacer(racers[1], N + base + 30, -28, 430);
+    placeRacer(racers[2], N + base - 42, 24, 418);
+    placeRacer(racers[3], N + base - 84, -16, 405);
+    placeRacer(racers[4], N + base - 120, 30, 396);
+    placeRacer(racers[5], N + base - 156, -30, 388);
+    for (const r of racers){ r.lap = 3; r.lastLap = 23.847; r.bestLap = 23.847; r.lapStart = 47.694; }
+    // pre-laid skid arc + smoke so the drift reads in a still frame
+    for (let i = 0; i < 42; i++){
+      const p = pointAt(N + base - i * 1.1, 6 - i * 0.5);
+      skids.push({ x: p.x, y: p.y, ang: p.ang + 0.4, life: 6 - i * 0.12 });
+    }
+    for (let i = 0; i < 34; i++) spawnSmoke(player);
+    showBanner('FINAL LAP · 最后一圈!', 2);
+  } else if (SHOT === 'finish'){
+    state = 'finished'; LAPS = 3; raceTime = 74.618;
+    placeRacer(player, LAPS * N + 26, -10, 300);
+    placeRacer(racers[1], LAPS * N - 38, 22, 430);
+    placeRacer(racers[2], LAPS * N - 92, -26, 420);
+    placeRacer(racers[3], LAPS * N - 150, 14, 408);
+    placeRacer(racers[4], LAPS * N - 214, -18, 398);
+    placeRacer(racers[5], LAPS * N - 286, 28, 390);
+    player.finishTime = 74.618; player.bestLap = 23.847; player.lastLap = 24.102; player.lap = 4;
+    for (let i = 1; i < racers.length; i++){ racers[i].lap = 3; racers[i].bestLap = 24.4 + i * 0.6; }
+  }
+  updateCamera(1);
+}
+resetRace();
+if (SHOT) setupShot();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
