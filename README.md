@@ -32,6 +32,16 @@ the tower's 2,248 bronze bells.
   final-lap banner, wrong-way warning, podium standings.
 - **Boost pads**, a live minimap, speedometer, pause, mute, touch
   controls, and synthesized WebAudio engine / beeps / boost sounds.
+- **Slipstream slingshot** — sit in a rival's wake to charge the
+  draft meter; a full meter fires an automatic boost past them.
+- **Lantern pickups** — eight glowing lanterns float off the racing
+  line each lap; collect five to light the tower for a boost.
+- **Sector timing & telemetry** — three timing sectors with split
+  deltas vs your best, a bilingual commentary feed, and a results
+  grade (S/A/B/C/D) from overtakes, drift score, clean laps,
+  lanterns and top speed.
+- **Three difficulties** (Rookie / Pro / Legend, `Q` in the menu,
+  remembered between visits) scaling AI pace and rubber-banding.
 - **Hand-drawn in code** — the octagonal tower plaza with bronze
   bells, the Grand Canal, grandstand crowd, lantern lamps and trees;
   zero external assets, runs offline.
