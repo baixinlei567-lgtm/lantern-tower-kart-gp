@@ -154,7 +154,8 @@ const RACER_DEFS = [
   { name: 'Bell Keeper 守铃人', color: '#9775fa', dark: '#5f3dc4', helmet: '#d0bfff', ai: true, skill: 0.928 },
   { name: 'Night Ferry 夜渡', color: '#22b8cf', dark: '#0b7285', helmet: '#fff3bf', ai: true, skill: 0.910 }
 ];
-let LAPS = [1, 3, 5].includes(parseInt(params.get('laps') || '3', 10)) ? parseInt(params.get('laps'), 10) : 3;
+const lapsParam = parseInt(params.get('laps') || '3', 10);
+let LAPS = [1, 3, 5].includes(lapsParam) ? lapsParam : 3;
 let state = 'menu';            // menu | countdown | racing | paused | finished
 let racers = [], player = null;
 let raceTime = 0, countdownT = 0, banner = '', bannerT = 0, shake = 0;
@@ -178,10 +179,38 @@ function makeRacers(){
   });
   player = racers[0];
 }
+/* Difficulty scales AI pace and rubber-banding. Chosen in the menu
+   with Q / click, remembered between visits (never in shot mode, so
+   screenshots stay deterministic). */
+const DIFFS = [
+  { name: 'ROOKIE 新手', pace: 0.94, band: 0.030 },
+  { name: 'PRO 进阶',    pace: 1.00, band: 0.045 },
+  { name: 'LEGEND 传奇', pace: 1.045, band: 0.060 }
+];
+let difficulty = 1;
+try {
+  if (!SHOT) difficulty = clamp(parseInt(localStorage.getItem('kartDiff') || '1', 10) || 1, 0, 2);
+} catch (err) { difficulty = 1; }
+function cycleDifficulty(){
+  difficulty = (difficulty + 1) % DIFFS.length;
+  try { localStorage.setItem('kartDiff', String(difficulty)); } catch (err) {}
+  beep(660 + difficulty * 160, 0.12, 0.07, 'triangle');
+}
+/* Lantern pickups: glowing lanterns float just off the racing line.
+   Collecting five lights the tower — a short boost and a banner.
+   They respawn each lap, rewarding a wider, braver line. */
+const LANTERNS = [0.06, 0.18, 0.30, 0.44, 0.57, 0.69, 0.82, 0.93]
+  .map((f, i) => ({ prog: f * N, lat: [44, -46, 40, -42, 46, -40, 42, -44][i], taken: false, bob: i * 1.7 }));
+/* Slipstream: sitting in a rival's wake charges a draft meter;
+   a full meter fires a slingshot boost, classic kart catch-up. */
+let draft = { charge: 0, target: null, active: false };
 function resetRace(){
   makeRacers();
   raceTime = 0; banner = ''; bannerT = 0; shake = 0;
-  skids = []; particles = [];
+  skids = []; particles = []; commentary = [];
+  telemetry = freshTelemetry(); sectorState = freshSectors(); ghostReset();
+  draft = { charge: 0, target: null, active: false };
+  for (const l of LANTERNS) l.taken = false;
   for (const c of CONES){ c.hit = 0; c.vx = c.vy = c.rot = 0; }
   for (const p of PADS) p.cool = 0;
   const p = pointAt(player.prog, 0); cam.x = p.x; cam.y = p.y;
@@ -196,6 +225,171 @@ function standings(){
 }
 function playerPos(){ return standings().indexOf(player) + 1; }
 function showBanner(text, secs){ banner = text; bannerT = secs || 2.2; }
+
+/* ---------------- Telemetry, sectors & race commentary ----------------
+   Added in-window revision: the circuit is split into three timing
+   sectors (canal straight / tower hairpin / esses). Every crossing
+   records a split, compares it with the player's best split for that
+   sector, and feeds a short bilingual commentary line into the HUD.
+   Telemetry also tracks top speed, drift score, overtakes, boosts,
+   lantern pickups, cone hits and off-track time for the results
+   screen, so a finished race reports how it was driven, not just
+   where it ended. Everything is plain state reset by resetRace(). */
+const SECTOR_FRACS = [0, 1 / 3, 2 / 3];            // sector start fractions
+const SECTOR_NAMES = ['S1 Canal 运河直道', 'S2 Tower 塔下弯', 'S3 Esses 连环弯'];
+let telemetry = null, commentary = [], sectorState = null;
+function freshTelemetry(){
+  return { topSpeed: 0, driftScore: 0, driftTime: 0, bestDrift: 0,
+    overtakes: 0, boosts: 0, pads: 0, cones: 0, resets: 0,
+    offTrackTime: 0, lanterns: 0, slipstreams: 0, lastPos: 6,
+    posTimer: 0, cleanLap: true, cleanLaps: 0 };
+}
+function freshSectors(){
+  return { current: 0, sectorStart: 0, lastSplit: null, lastDelta: null,
+    best: [null, null, null], splits: [], deltaT: 0 };
+}
+function sayCommentary(text){
+  commentary.unshift({ text, t: raceTime });
+  if (commentary.length > 4) commentary.length = 4;
+}
+function sectorOf(prog){
+  const frac = (((prog % N) + N) % N) / N;
+  return frac < SECTOR_FRACS[1] ? 0 : frac < SECTOR_FRACS[2] ? 1 : 2;
+}
+function updateSectors(){
+  if (!sectorState || state !== 'racing' || player.prog < 0) return;
+  const s = sectorOf(player.prog);
+  if (s === sectorState.current) return;
+  const split = raceTime - sectorState.sectorStart;
+  const prev = sectorState.current;
+  if (split > 1.5 && raceTime > 2){
+    const best = sectorState.best[prev];
+    sectorState.lastSplit = split;
+    sectorState.lastDelta = best == null ? null : split - best;
+    sectorState.deltaT = 3.2;
+    sectorState.splits.push({ sector: prev, lap: player.lap, split });
+    if (best == null || split < best){
+      sectorState.best[prev] = split;
+      if (best != null) sayCommentary('🟣 ' + SECTOR_NAMES[prev] + ' personal best 个人最佳!');
+    } else if (sectorState.lastDelta > 0.8){
+      sayCommentary('⏱ ' + SECTOR_NAMES[prev] + ' +' + sectorState.lastDelta.toFixed(2) + 's — find the apex 找准弯心');
+    }
+  }
+  sectorState.current = s;
+  sectorState.sectorStart = raceTime;
+}
+function updateTelemetry(dt){
+  if (!telemetry || state !== 'racing') return;
+  telemetry.topSpeed = Math.max(telemetry.topSpeed, Math.abs(player.speed));
+  if (player.drifting){
+    telemetry.driftTime += dt;
+    telemetry.driftScore += dt * Math.abs(player.speed) * 0.22;
+    telemetry.bestDrift = Math.max(telemetry.bestDrift, player.driftCharge);
+  }
+  if (player.offTrack && Math.abs(player.speed) > 40){
+    telemetry.offTrackTime += dt;
+    telemetry.cleanLap = false;
+  }
+  // Overtake detection is debounced: a position must hold for half a
+  // second before it counts, so side-by-side wobble is not farmed.
+  const pos = playerPos();
+  if (pos !== telemetry.lastPos){
+    telemetry.posTimer += dt;
+    if (telemetry.posTimer > 0.5){
+      if (pos < telemetry.lastPos){
+        telemetry.overtakes += telemetry.lastPos - pos;
+        sayCommentary('🔥 Overtake! 超车成功 — now P' + pos + ' 现在第' + pos + '名');
+        beep(1175, 0.12, 0.06, 'triangle');
+      } else {
+        sayCommentary('⚠ Lost a place 被超越 — P' + pos);
+      }
+      telemetry.lastPos = pos; telemetry.posTimer = 0;
+    }
+  } else telemetry.posTimer = 0;
+  if (sectorState && sectorState.deltaT > 0) sectorState.deltaT -= dt;
+}
+/* ---------------- Best-lap ghost ----------------
+   The player's trajectory is sampled ten times a second. When a lap
+   beats the stored best, its samples become the ghost; on later laps
+   a translucent kart replays that lap in real time so the player can
+   race their own best line through the tower hairpin. The ghost is
+   purely visual: no collision, no standings effect. Samples are
+   [t, x, y, ang, prog] with t relative to the lap start. */
+let ghost = { recording: [], best: null, sampleT: 0, lapAtStart: 1 };
+function ghostReset(){
+  ghost = { recording: [], best: ghost.best, sampleT: 0, lapAtStart: 1 };
+}
+function ghostSample(dt){
+  if (state !== 'racing' || player.prog < 0) return;
+  ghost.sampleT += dt;
+  if (ghost.sampleT < 0.1) return;
+  ghost.sampleT = 0;
+  ghost.recording.push([raceTime - player.lapStart, player.x, player.y,
+    player.ang, player.prog]);
+  if (ghost.recording.length > 1400) ghost.recording.shift();
+}
+function ghostCommitLap(lapTime){
+  if (ghost.recording.length < 40) return;
+  if (!ghost.best || lapTime < ghost.best.time){
+    ghost.best = { time: lapTime, samples: ghost.recording };
+    if (player.lap > 2) sayCommentary('👻 New ghost lap 幽灵圈更新 ' + fmtTime(lapTime));
+  }
+  ghost.recording = [];
+}
+function ghostPose(){
+  if (!ghost.best || state !== 'racing' || player.lap < 2) return null;
+  const t = raceTime - player.lapStart;
+  const s = ghost.best.samples;
+  if (t < 0 || t > ghost.best.time) return null;
+  // binary search the bracketing samples, then interpolate
+  let lo = 0, hi = s.length - 1;
+  while (lo < hi){
+    const mid = (lo + hi) >> 1;
+    if (s[mid][0] < t) lo = mid + 1; else hi = mid;
+  }
+  const b = s[lo], a = s[Math.max(0, lo - 1)];
+  const span = Math.max(0.001, b[0] - a[0]);
+  const f = clamp((t - a[0]) / span, 0, 1);
+  return { x: lerp(a[1], b[1], f), y: lerp(a[2], b[2], f),
+    ang: a[3] + angDiff(b[3], a[3]) * f, prog: lerp(a[4], b[4], f) };
+}
+function ghostDeltaMeters(){
+  const g = ghostPose();
+  if (!g) return null;
+  // compare progress within the current lap, in display metres
+  const lapProg = ((player.prog % N) + N) % N;
+  const ghostProg = ((g.prog % N) + N) % N;
+  return Math.round((lapProg - ghostProg) * (TRACK_LEN / N) / 9);
+}
+function drawGhost(){
+  const g = ghostPose();
+  if (!g) return;
+  ctx.save();
+  ctx.globalAlpha = 0.42;
+  ctx.translate(g.x, g.y); ctx.rotate(g.ang);
+  ctx.fillStyle = 'rgba(190,240,255,0.9)';
+  roundRect(-19, -13, 38, 26, 8); ctx.fill();
+  ctx.fillStyle = 'rgba(20,60,90,0.9)';
+  roundRect(-6, -9, 16, 18, 5); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(1, 0, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.globalAlpha = 0.75;
+  ctx.font = '600 12px "Segoe UI","PingFang SC",sans-serif';
+  ctx.textAlign = 'center'; ctx.fillStyle = '#cfefff';
+  ctx.fillText('👻 BEST', g.x, g.y - 30);
+  ctx.globalAlpha = 1;
+}
+function telemetryGrade(){
+  if (!telemetry) return '—';
+  let score = telemetry.overtakes * 14 + telemetry.lanterns * 6 +
+    telemetry.cleanLaps * 18 + Math.min(30, telemetry.driftScore / 40) +
+    telemetry.slipstreams * 8 - telemetry.cones * 7 - telemetry.resets * 10 -
+    Math.min(24, telemetry.offTrackTime * 2);
+  if (playerPos() === 1) score += 40;
+  return score >= 95 ? 'S' : score >= 70 ? 'A' : score >= 48 ? 'B' :
+    score >= 28 ? 'C' : 'D';
+}
 
 /* ---------------- Input ---------------- */
 const keys = {};
@@ -216,6 +410,7 @@ window.addEventListener('keydown', e => {
     else if (state === 'paused') state = 'racing';
   }
   if (e.code === 'KeyR' && state === 'racing') resetKartToTrack();
+  if (state === 'menu' && e.code === 'KeyQ') cycleDifficulty();
   if (state === 'menu' && ['Digit1','Digit2','Digit3'].includes(e.code))
     LAPS = [1, 3, 5][parseInt(e.code.slice(-1), 10) - 1];
 });
@@ -246,6 +441,8 @@ for (const [id, k] of [['tLeft','left'],['tRight','right'],['tGas','up'],['tBrak
   el.addEventListener('pointercancel', off);
 }
 function resetKartToTrack(){
+  if (telemetry){ telemetry.resets++; telemetry.cleanLap = false; }
+  draft.charge = 0;
   const p = pointAt(player.prog, 0);
   player.x = p.x; player.y = p.y; player.ang = p.ang;
   player.vx = player.vy = 0; player.drifting = false; player.driftCharge = 0;
@@ -296,9 +493,17 @@ function crossLap(r){
   if (r.lap >= 1 && lapTime > 3){
     r.lastLap = lapTime;
     if (r.bestLap == null || lapTime < r.bestLap) r.bestLap = lapTime;
+    if (r === player) ghostCommitLap(lapTime);
   }
   r.lapStart = raceTime;
   r.lap += 1;
+  if (r === player && telemetry){
+    if (telemetry.cleanLap && r.lap > 2){ telemetry.cleanLaps++; sayCommentary('✨ Clean lap 零失误一圈!'); }
+    telemetry.cleanLap = true;
+    for (const l of LANTERNS) l.taken = false;
+    // sector wrap (S3 -> S1) is recorded by updateSectors() later in
+    // the same frame; resetting here would swallow the S3 split.
+  }
   if (r === player){
     if (r.lap > LAPS){ /* handled by finish check */ }
     else if (r.lap === LAPS){ showBanner('FINAL LAP · 最后一圈!'); beep(990, 0.16, 0.09); }
@@ -307,6 +512,73 @@ function crossLap(r){
 }
 
 /* ---------------- Simulation ---------------- */
+/* Slipstream physics: a rival 26–120 units ahead, within a narrow
+   cone of the player's heading, shelters the kart. Charge builds
+   faster the closer and straighter the tow; leaving the wake decays
+   it. At full charge the slingshot fires automatically. */
+function updateDraft(dt){
+  const p = player;
+  let best = null, bestScore = 0;
+  if (state === 'racing' && p.speed > 240 && !p.offTrack){
+    const fx = Math.cos(p.ang), fy = Math.sin(p.ang);
+    for (const r of racers){
+      if (r === p || r.finishTime != null) continue;
+      const dx = r.x - p.x, dy = r.y - p.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 26 || dist > 124) continue;
+      const align = (dx * fx + dy * fy) / dist;
+      if (align < 0.86) continue;
+      const score = align * (1 - (dist - 26) / 110);
+      if (score > bestScore){ bestScore = score; best = r; }
+    }
+  }
+  draft.target = best;
+  draft.active = !!best;
+  if (best){
+    draft.charge = Math.min(1, draft.charge + dt * (0.55 + bestScore * 0.75));
+    if (Math.random() < 0.6){
+      particles.push({ x: p.x + rr(-16, 16), y: p.y + rr(-16, 16),
+        vx: Math.cos(p.ang) * 260, vy: Math.sin(p.ang) * 260,
+        life: 0.22, max: 0.22, r: 3.5, kind: 'wind' });
+    }
+    if (draft.charge >= 1){
+      p.boostT = Math.max(p.boostT, 1.05);
+      draft.charge = 0;
+      if (telemetry){ telemetry.slipstreams++; telemetry.boosts++; }
+      showBanner('💨 SLIPSTREAM! 尾流弹射!', 1.1);
+      sayCommentary('💨 Slingshot past ' + best.def.name + ' 尾流超车!');
+      beep(980, 0.24, 0.08, 'sawtooth');
+    }
+  } else {
+    draft.charge = Math.max(0, draft.charge - dt * 0.45);
+  }
+}
+/* Lantern collection: generous 40-unit radius so collecting at speed
+   feels fair; every fifth lantern lights the tower for a boost. */
+function updateLanterns(){
+  const p = player;
+  for (const l of LANTERNS){
+    if (l.taken) continue;
+    const lp = pointAt(l.prog, l.lat);
+    if (Math.hypot(p.x - lp.x, p.y - lp.y) > 40) continue;
+    l.taken = true;
+    if (telemetry) telemetry.lanterns++;
+    for (let i = 0; i < 14; i++){
+      particles.push({ x: lp.x, y: lp.y, vx: rr(-90, 90), vy: rr(-130, -30),
+        life: rr(0.4, 0.8), max: 0.8, r: rr(3, 6), kind: 'spark' });
+    }
+    beep(1320, 0.14, 0.07, 'sine');
+    const n = telemetry ? telemetry.lanterns : 0;
+    if (n % 5 === 0){
+      p.boostT = Math.max(p.boostT, 1.2);
+      if (telemetry) telemetry.boosts++;
+      showBanner('🏮 TOWER LIT! 点亮燃灯塔!', 1.3);
+      sayCommentary('🏮 Five lanterns — the tower glows 五盏灯亮塔!');
+    } else {
+      sayCommentary('🏮 Lantern ' + n + ' collected 收集灯笼 ×' + n);
+    }
+  }
+}
 function updatePlayer(dt){
   const p = player;
   const fx = Math.cos(p.ang), fy = Math.sin(p.ang);
@@ -320,7 +592,7 @@ function updatePlayer(dt){
   if (wantDrift && !p.drifting){ p.drifting = true; p.driftDir = steer; p.driftCharge = 0; }
   if (p.drifting){
     if (!keys.drift || fwd < 120){
-      if (p.driftCharge > 0.45){ p.boostT = Math.max(p.boostT, 0.55 + p.driftCharge * 0.5); beep(520, 0.22, 0.07, 'sawtooth'); }
+      if (p.driftCharge > 0.45){ p.boostT = Math.max(p.boostT, 0.55 + p.driftCharge * 0.5); if (telemetry) telemetry.boosts++; beep(520, 0.22, 0.07, 'sawtooth'); }
       p.drifting = false; p.driftCharge = 0;
     } else {
       p.driftCharge = Math.min(1.6, p.driftCharge + dt);
@@ -369,7 +641,7 @@ function updatePlayer(dt){
     if (pad.cool > 0) continue;
     const pp = pointAt(pad.prog, pad.lat);
     if (Math.hypot(p.x - pp.x, p.y - pp.y) < 46){
-      p.boostT = Math.max(p.boostT, 1.15); pad.cool = 2.5;
+      p.boostT = Math.max(p.boostT, 1.15); pad.cool = 2.5; if (telemetry){ telemetry.pads++; telemetry.boosts++; }
       beep(740, 0.2, 0.08, 'sawtooth'); showBanner('BOOST! 加速!', 0.9);
     }
   }
@@ -377,7 +649,7 @@ function updatePlayer(dt){
   for (const c of CONES){
     if (c.hit) continue;
     if (Math.hypot(p.x - c.x, p.y - c.y) < 26){
-      c.hit = 1; c.vx = p.vx * 0.7 + rr(-60, 60); c.vy = p.vy * 0.7 + rr(-60, 60);
+      c.hit = 1; if (telemetry){ telemetry.cones++; telemetry.cleanLap = false; } c.vx = p.vx * 0.7 + rr(-60, 60); c.vy = p.vy * 0.7 + rr(-60, 60);
       p.vx *= 0.55; p.vy *= 0.55; shake = Math.max(shake, 5);
       beep(180, 0.12, 0.09, 'triangle');
     }
@@ -389,10 +661,10 @@ function updateAI(r, dt){
   const here = pointAt(r.prog, 0);
   // target speed: skill-scaled, braked by upcoming curvature,
   // gentle rubber-banding keeps the pack honest but beatable
-  let target = 545 * r.def.skill;
+  let target = 545 * r.def.skill * DIFFS[difficulty].pace;
   target *= 1 - clamp(here.curve * 1.15, 0, 0.46);
   const gap = player.prog - r.prog;               // samples behind player
-  target *= 1 + clamp(gap / 2600, -0.035, 0.045);
+  target *= 1 + clamp(gap / 2600, -DIFFS[difficulty].band * 0.78, DIFFS[difficulty].band);
   if (r.boostT > 0){ r.boostT -= dt; target += 130; }
   const accel = r.speed < target ? 330 : 620;
   r.speed += clamp(target - r.speed, -accel * dt, accel * dt);
@@ -574,17 +846,70 @@ function drawWorld(){
   drawGrandstand();
   // cones
   for (const c of CONES) drawCone(c);
+  drawLanternPickups();
   // particles under karts
   for (const pt of particles){
     const a = clamp(pt.life / pt.max, 0, 1);
+    if (pt.kind === 'wind'){
+      // slipstream streaks: short lines along the airflow
+      ctx.strokeStyle = 'rgba(190,240,255,' + (a * 0.8) + ')';
+      ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(pt.x, pt.y);
+      ctx.lineTo(pt.x - pt.vx * 0.09, pt.y - pt.vy * 0.09);
+      ctx.stroke();
+      continue;
+    }
     ctx.fillStyle = pt.kind === 'flame'
       ? 'rgba(255,' + Math.round(120 + a * 110) + ',30,' + (a * 0.85) + ')'
-      : 'rgba(235,235,235,' + (a * 0.55) + ')';
+      : pt.kind === 'spark'
+        ? 'rgba(255,205,60,' + (a * 0.95) + ')'
+        : 'rgba(235,235,235,' + (a * 0.55) + ')';
     ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.r * (pt.kind === 'smoke' ? (1.6 - a) : a), 0, Math.PI * 2); ctx.fill();
   }
   // karts, player last (on top)
   for (const r of racers) if (r !== player) drawKart(r);
+  drawGhost();
   drawKart(player);
+}
+/* Floating lantern pickups: red paper lantern, gold ribs, warm halo,
+   gentle bob. A dashed ring shows the collection radius so players
+   can judge the line at speed. Taken lanterns vanish until next lap. */
+function drawLanternPickups(){
+  for (const l of LANTERNS){
+    if (l.taken) continue;
+    const p = pointAt(l.prog, l.lat);
+    const bob = Math.sin(raceTime * 2.6 + l.bob) * 4;
+    const pulse = 0.5 + Math.sin(raceTime * 4 + l.bob) * 0.18;
+    ctx.strokeStyle = 'rgba(255,210,62,' + pulse + ')';
+    ctx.lineWidth = 2.5; ctx.setLineDash([7, 7]);
+    ctx.beginPath(); ctx.arc(p.x, p.y, 40, 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    const halo = ctx.createRadialGradient(p.x, p.y + bob, 2, p.x, p.y + bob, 46);
+    halo.addColorStop(0, 'rgba(255,190,60,0.55)');
+    halo.addColorStop(1, 'rgba(255,190,60,0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath(); ctx.arc(p.x, p.y + bob, 46, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.22)';
+    ctx.beginPath(); ctx.ellipse(p.x + 4, p.y + 16, 15, 6, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.save(); ctx.translate(p.x, p.y + bob);
+    ctx.fillStyle = '#d92b1f';
+    ctx.beginPath(); ctx.ellipse(0, 0, 17, 14, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,210,62,0.85)'; ctx.lineWidth = 1.6;
+    for (const k of [-0.62, -0.3, 0, 0.3, 0.62]){
+      ctx.beginPath();
+      ctx.ellipse(0, 0, Math.max(2, 17 * Math.sqrt(1 - k * k)) * 0.98, 14, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#8f1d14';
+    ctx.fillRect(-6, -18, 12, 5); ctx.fillRect(-6, 13, 12, 5);
+    ctx.strokeStyle = '#ffd23e'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(0, 18); ctx.lineTo(0, 27); ctx.stroke();
+    ctx.fillStyle = '#fff3bf';
+    ctx.font = '800 13px "PingFang SC",sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('灯', 0, 5);
+    ctx.restore();
+  }
 }
 function roundRect(x, y, w, h, r){
   ctx.beginPath();
@@ -772,6 +1097,7 @@ function drawHUD(){
   }
 
   drawMinimap();
+  drawRaceExtras();
   // wrong way
   const tang = PTS[player.idx];
   const wrong = state === 'racing' && player.speed > 90 &&
@@ -798,6 +1124,67 @@ function drawHUD(){
   ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.font = '600 13px "Segoe UI",sans-serif';
   ctx.textAlign = 'left';
   ctx.fillText('WASD / arrows drive · Space drift · R reset · P pause · M ' + (muted ? 'unmute' : 'mute'), 18, H - 16);
+}
+/* Extra HUD layer for the in-window systems: slipstream meter under
+   the position panel, lantern tally, sector split delta toast, and
+   the commentary feed above the minimap. Kept in one function so the
+   original HUD layout is untouched. */
+function drawRaceExtras(){
+  // slipstream meter
+  const mx = 16, my = 132, mw = 196;
+  panel(mx, my, mw, 54);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = draft.active ? '#9beaff' : 'rgba(255,255,255,0.75)';
+  ctx.font = '800 14px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText(draft.active ? '💨 SLIPSTREAM 尾流蓄力' : '💨 slipstream 尾流', mx + 12, my + 21);
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  roundRect(mx + 12, my + 30, mw - 24, 11, 5); ctx.fill();
+  if (draft.charge > 0){
+    const grad = ctx.createLinearGradient(mx + 12, 0, mx + mw - 12, 0);
+    grad.addColorStop(0, '#2e7de6'); grad.addColorStop(1, '#9beaff');
+    ctx.fillStyle = grad;
+    roundRect(mx + 12, my + 30, (mw - 24) * draft.charge, 11, 5); ctx.fill();
+  }
+  const gd = ghostDeltaMeters();
+  if (gd != null){
+    ctx.fillStyle = gd >= 0 ? '#51cf66' : '#ff8787';
+    ctx.font = '800 15px "Segoe UI","PingFang SC",sans-serif';
+    ctx.fillText('👻 ghost ' + (gd >= 0 ? '+' : '') + gd + 'm', mx + 112, my + 21);
+  }
+  // lantern tally + sector name, right of the meter
+  ctx.fillStyle = '#ffd23e';
+  ctx.font = '800 16px "Segoe UI","PingFang SC",sans-serif';
+  ctx.fillText('🏮 ×' + (telemetry ? telemetry.lanterns : 0) +
+    '   ' + (sectorState ? SECTOR_NAMES[sectorState.current] : ''), mx + 4, my + 78);
+  // sector split delta toast
+  if (sectorState && sectorState.deltaT > 0 && sectorState.lastSplit != null){
+    const d = sectorState.lastDelta;
+    ctx.globalAlpha = clamp(sectorState.deltaT, 0, 1);
+    ctx.textAlign = 'center';
+    ctx.font = '800 24px "Segoe UI","PingFang SC",sans-serif';
+    ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    const label = 'SPLIT ' + sectorState.lastSplit.toFixed(2) + 's' +
+      (d == null ? '' : '  ' + (d <= 0 ? '▼' : '▲') + Math.abs(d).toFixed(2));
+    ctx.strokeText(label, W / 2, 222);
+    ctx.fillStyle = d == null ? '#fff' : d <= 0 ? '#51cf66' : '#ff8787';
+    ctx.fillText(label, W / 2, 222);
+    ctx.globalAlpha = 1;
+  }
+  // commentary feed (newest first, fades after 6 seconds)
+  ctx.textAlign = 'left';
+  commentary.forEach((c, i) => {
+    const age = raceTime - c.t;
+    if (age > 6) return;
+    ctx.globalAlpha = clamp(6 - age, 0, 1) * (1 - i * 0.18);
+    ctx.font = '700 15px "Segoe UI","PingFang SC",sans-serif';
+    const w = ctx.measureText(c.text).width + 24;
+    const y = H - 226 - i * 34;
+    ctx.fillStyle = 'rgba(12,20,16,0.62)';
+    roundRect(16, y - 20, w, 28, 9); ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.fillText(c.text, 28, y);
+  });
+  ctx.globalAlpha = 1;
 }
 function drawMinimap(){
   const mw = 218, mh = 158, mx = 16, my = H - mh - 34;
@@ -850,7 +1237,8 @@ function drawMenu(){
   ctx.fillStyle = '#fff'; ctx.font = '800 28px "Segoe UI","PingFang SC",sans-serif';
   ctx.fillText('▶ START 开始', W / 2, by + 40);
   ctx.font = '600 15px "Segoe UI",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.75)';
-  ctx.fillText('or press Enter · R resets to track · P pause · M mute', W / 2, by + 92);
+  ctx.fillText('DIFFICULTY 难度 (Q): ' + DIFFS[difficulty].name + ' · collect lanterns 🏮 · slipstream rivals 💨', W / 2, by + 92);
+  ctx.fillText('or press Enter · R resets to track · P pause · M mute', W / 2, by + 118);
 }
 function drawCountdown(){
   const n = Math.ceil(countdownT - 0.999);
@@ -883,7 +1271,9 @@ function drawFinished(){
   ctx.fillStyle = pos === 1 ? '#ffd23e' : '#fff'; ctx.fillText(title, W / 2, 108);
   ctx.font = '600 20px "Segoe UI","PingFang SC",sans-serif'; ctx.fillStyle = 'rgba(255,255,255,0.9)';
   ctx.fillText('Your time ' + fmtTime(player.finishTime) + ' · best lap ' + fmtTime(player.bestLap) +
-    ' · 总成绩 ' + fmtTime(player.finishTime), W / 2, 146);
+    ' · grade 评级 ' + telemetryGrade() + ' · 🏮×' + (telemetry ? telemetry.lanterns : 0) +
+    ' · overtakes 超车 ' + (telemetry ? telemetry.overtakes : 0) +
+    ' · top 极速 ' + Math.round((telemetry ? telemetry.topSpeed : 0) * 0.32) + 'km/h', W / 2, 146);
   const bw = 560, bx = W / 2 - bw / 2, by = 176;
   panel(bx, by, bw, 44 + racers.length * 44);
   standings().forEach((r, i) => {
@@ -948,13 +1338,14 @@ function render(){
     if (state === 'countdown') drawCountdown();
     if (state === 'paused') drawPaused();
     if (helpOn && state === 'racing'){
-      panel(W / 2 - 300, H / 2 - 120, 600, 240);
+      panel(W / 2 - 300, H / 2 - 138, 600, 276);
       ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
       ctx.font = '800 28px "Segoe UI","PingFang SC",sans-serif';
       ctx.fillText('HOW TO PLAY 玩法', W / 2, H / 2 - 76);
       ctx.font = '600 19px "Segoe UI","PingFang SC",sans-serif';
       const lines = ['WASD / arrows — drive & steer 驾驶', 'Space + steer — drift, release for mini-turbo 漂移加速',
-        'Cyan pads = boost · grass & cones slow you down', 'R reset to track · P pause · M mute · H close'];
+        'Cyan pads = boost · 🏮 lanterns ×5 lights the tower',
+        'Sit in a rival wake 💨 to charge a slipstream slingshot', 'R reset to track · P pause · M mute · H close'];
       lines.forEach((s, i) => ctx.fillText(s, W / 2, H / 2 - 34 + i * 36));
     }
   }
@@ -974,6 +1365,7 @@ function frame(now){
     updatePlayer(dt);
     for (const r of racers) if (r.def.ai) updateAI(r, dt);
     collideKarts();
+    updateDraft(dt); updateLanterns(); updateSectors(); updateTelemetry(dt); ghostSample(dt);
   }
   if (dt > 0) updateFx(dt);
   updateCamera(dt || 0.016);
