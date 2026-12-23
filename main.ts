@@ -1,38 +1,34 @@
-// The Lantern Tower Escape · 燃灯塔密室 — make.fun escape-room entry.
-// Tagline: Three locks, one dawn, above the Grand Canal.
-// Description: A complete one-room point-and-click escape game. Locked at
-//   midnight in the keeper's study of the Lantern Tower in Tongzhou,
-//   Beijing, the player explores a single candlelit frame — oak door,
-//   canal window with the tower outside, a sunset painting, a pendulum
-//   clock, bookshelves, a desk with lamp and radio, a floor safe, a plant
-//   and the sleeping tower cat. Three locks guard the way out: the desk
-//   drawer (small key hidden behind the painting, the clue in plain
-//   sight), the safe's four-digit keypad (code broadcast by the battery
-//   radio; the battery hides in the clock, released only at the tower
-//   bell hour named in the keeper's memo), and the oak door itself
-//   (brass key inside the safe). Inventory bar, lock tracker, clue
-//   journal, contextual hints, timer and score are always on screen.
-// How to play: Click objects to explore them up close; select an item in
-//   the inventory bar, then click where to use it. Clock: H/M buttons or
-//   arrow keys, then Strike. Safe: on-screen keypad or number keys.
-//   H = hint, J = clue journal, M = mute, Esc = back, Enter = start.
-// Features: six-step puzzle chain across three locks; seeded variants
-//   (?seed=N changes the safe code, bell hour and book palette);
-//   deterministic screenshot scenes (?shot=start|play|clock|radio|safe|end);
-//   all art drawn in code on one canvas (moonlit tower, canal
-//   reflections, dust motes, lamp flicker, dawn ending); all sound
-//   synthesized with WebAudio (clicks, pickups, unlocks, tower bell,
-//   radio code tones, cat purr, win chime); zero external assets,
-//   runs offline from static files in desktop Chrome.
-// Screenshots: screenshots/1-start.jpg (title over the room),
-//   2-play.jpg (exploring, inventory and lock tracker visible),
-//   3-safe.jpg (safe keypad close-up), 4-end.jpg (dawn escape);
-//   shots.json is the replay recipe for each capture.
+// 燃灯塔卡丁大奖赛 · Lantern Tower Kart GP — make.fun kart-racer entry.
+// Tagline: Drift around the Lantern Tower, draft down the Grand Canal.
+// Description: A complete top-down arcade kart racer around the Randeng
+//   Fo Shelita (Lantern Tower) and the Grand Canal in Tongzhou,
+//   Beijing. You race five AI rivals — Dengdeng the tower spirit,
+//   A-Lei, the Canal Cat, the Bell Keeper and the Night Ferry — on a
+//   hand-shaped circuit with a canal straight, a fast sweeper, esses
+//   and a hairpin behind the tower. Drift mini-turbo, slipstream
+//   slingshot, lantern pickups that light the tower, boost pads,
+//   cones, grass that bites, sector timing, a best-lap ghost,
+//   three difficulties, 1/3/5 laps, timing tower, minimap, podium
+//   standings and a results grade. All art is drawn in code (the
+//   octagonal thirteen-layer tower with its 2,248 bronze bells, the
+//   canal, grandstand crowd, lantern lamps and trees) and all sound
+//   is synthesized with WebAudio; zero external assets, runs offline.
+// How to play: WASD / arrow keys drive, Space or Shift + steer drifts
+//   (release for a mini-turbo), R resets to track, P pauses, M mutes,
+//   H shows help, Q in the menu cycles difficulty, 1/3/5 in the menu
+//   picks lap count, Enter starts. Touch buttons appear on mobile.
+// Screenshots: screenshots/1-start.jpg (title over the circuit),
+//   2-race.jpg (racing with HUD and timing tower), 3-drift.jpg
+//   (drifting with skid marks and smoke), 4-finish.jpg (podium
+//   standings); shots.json is the replay recipe for each capture.
 // Source outline: game/index.html is a single self-contained file —
-//   seeded setup, state and inventory, WebAudio synth, HUD helpers,
-//   canvas primitives, the room and its furniture, close-up panels for
-//   every hotspot, clue journal, title and dawn-win scenes, pointer and
-//   keyboard input, screenshot presets and the main loop.
+//   track spline and sampling, roster and difficulties, pads / cones /
+//   lanterns, race state, synthesized audio, keyboard and touch
+//   input, kart physics with grip-vs-slide drift, AI driving with
+//   curvature braking and rubber-banding, best-lap ghost recording,
+//   lap and sector timing, collisions and pickups, slipstream,
+//   scenery / tower / track / kart / HUD drawing, menu, countdown,
+//   finish and help screens, screenshot presets and the main loop.
 // This file follows the starter template: it copies game/ and
 // screenshots/ into the output directory and writes dossier.json with
 // vendor/makefun-game.ts's buildDossier. Run locally with:
@@ -70,6 +66,7 @@ try {
     join(out, 'dossier.json'),
     buildDossier(out, caps),
   );
+  console.log('kart dossier written to ' + join(out, 'dossier.json'));
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path
